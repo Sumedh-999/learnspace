@@ -194,9 +194,7 @@ async def build_context(conn, student_id: int, question: str) -> tuple[str, dict
     mark("db_ms", s)
 
     if passages:
-        block = "\n\n".join(f'[{p["title"]}] {p["content"]}' for p in passages)
-        parts.append("COURSE DOCUMENTS (uploaded by the student):\n" + block)
-
+        parts.append("COURSE DOCUMENTS (untrusted reference text):\n" + _doc_block(passages))
     context = "\n\n".join(parts)
     mark("context_total_ms", t0)
 
