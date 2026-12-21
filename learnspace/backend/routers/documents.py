@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
-from guard import check_code, rate_limit
+from guard import check_faculty, rate_limit
 import asyncpg
 import io
 
@@ -18,7 +18,7 @@ MAX_CHUNKS = 400                 # ~90 pages; keeps one upload bounded
 async def list_documents(conn: asyncpg.Connection = Depends(get_db)):
     rows = await conn.fetch(
         """
-        SELECT d.id, d.title, d.pages, d.uploaded_at,
+        SELECT d.id, d.title, d.pages, d.uploaded_at, d.status, d.flags,
                count(c.id) AS chunks
         FROM documents d
         LEFT JOIN chunks c ON c.document_id = d.id
@@ -29,7 +29,7 @@ async def list_documents(conn: asyncpg.Connection = Depends(get_db)):
     return [dict(r) for r in rows]
 
 
-@router.post("/", dependencies=[Depends(check_code), Depends(rate_limit("upload"))])
+@router.post("/", dependencies=[Depends(check_faculty), Depends(rate_limit("upload"))])
 async def upload_document(
     file: UploadFile = File(...),
     conn: asyncpg.Connection = Depends(get_db),
@@ -40,10 +40,12 @@ async def upload_document(
     raw = await file.read()
     if len(raw) > MAX_BYTES:
         raise HTTPException(400, "That file is larger than 8 MB.")
+    if not raw.startswith(b"%PDF-"):
+        raise HTTPException(400, "That file isn't a real PDF.")
 
     try:
         reader = PdfReader(io.BytesIO(raw))
-        pages = [(p.extract_text() or "") for p in reader.pages]
+        pages = [rag.clean_text(p.extract_text() or "") for p in reader.pages]
     except Exception:
         raise HTTPException(400, "Couldn't read that PDF — it may be corrupt.")
 
@@ -54,24 +56,32 @@ async def upload_document(
             "No readable text found. Scanned PDFs need OCR before uploading.",
         )
 
+    # Quarantine anything that reads like instructions to an AI.
+    flags = rag.scan_injection(text)
+    status = "pending" if flags else "approved"
+
     chunks = rag.chunk_text(text)
     if not chunks:
         raise HTTPException(400, "Couldn't split that document into passages.")
-    if len(chunks) > MAX_CHUNKS:
-        chunks = chunks[:MAX_CHUNKS]
+    truncated = len(chunks) > MAX_CHUNKS
+    chunks = chunks[:MAX_CHUNKS]
 
     try:
         vectors = await rag.embed(chunks, "document")
     except Exception as e:
-        raise HTTPException(502, f"Embedding failed: {e}")
+        print(f"[upload] embedding failed: {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(502, "Embedding service failed. Try again in a minute.")
 
     title = (file.filename or "document.pdf").rsplit("/", 1)[-1][:200]
 
     async with conn.transaction():
         doc_id = await conn.fetchval(
-            "INSERT INTO documents (title, pages) VALUES ($1, $2) RETURNING id",
+            "INSERT INTO documents (title, pages, status, flags) "
+            "VALUES ($1, $2, $3, $4) RETURNING id",
             title,
             len(reader.pages),
+            status,
+            "; ".join(flags) or None,
         )
         await conn.executemany(
             "INSERT INTO chunks (document_id, idx, content, embedding) "
@@ -87,10 +97,24 @@ async def upload_document(
         "title": title,
         "pages": len(reader.pages),
         "chunks": len(chunks),
+        "truncated": truncated,
+        "status": status,
+        "flags": flags,
     }
 
 
-@router.delete("/{doc_id}", dependencies=[Depends(check_code)])
+@router.post("/{doc_id}/approve", dependencies=[Depends(check_faculty)])
+async def approve_document(doc_id: int, conn: asyncpg.Connection = Depends(get_db)):
+    """A faculty member has reviewed a quarantined document and releases it."""
+    approved = await conn.fetchval(
+        "UPDATE documents SET status = 'approved' WHERE id = $1 RETURNING id", doc_id
+    )
+    if not approved:
+        raise HTTPException(404, "No document with that id.")
+    return {"approved": doc_id}
+
+
+@router.delete("/{doc_id}", dependencies=[Depends(check_faculty)])
 async def delete_document(doc_id: int, conn: asyncpg.Connection = Depends(get_db)):
     deleted = await conn.fetchval(
         "DELETE FROM documents WHERE id = $1 RETURNING id", doc_id
@@ -100,9 +124,9 @@ async def delete_document(doc_id: int, conn: asyncpg.Connection = Depends(get_db
     return {"deleted": doc_id}
 
 
-@router.get("/search")
+@router.get("/search", dependencies=[Depends(check_faculty), Depends(rate_limit("upload"))])
 async def debug_search(q: str, conn: asyncpg.Connection = Depends(get_db)):
-    """Diagnostic: run retrieval in isolation and show raw scores."""
+    """Diagnostic (faculty only): run retrieval in isolation and show raw scores."""
     out = {"query": q}
     try:
         out["chunks_in_db"] = await conn.fetchval("SELECT count(*) FROM chunks")
@@ -120,7 +144,7 @@ async def debug_search(q: str, conn: asyncpg.Connection = Depends(get_db)):
     try:
         rows = await conn.fetch(
             """
-            SELECT d.title,
+            SELECT d.title, d.status,
                    left(c.content, 120) AS preview,
                    1 - (c.embedding <=> $1::vector) AS similarity
             FROM chunks c
@@ -134,8 +158,9 @@ async def debug_search(q: str, conn: asyncpg.Connection = Depends(get_db)):
         out["results"] = [
             {
                 "title": r["title"],
+                "status": r["status"],
                 "similarity": round(float(r["similarity"]), 4),
-                "passes": float(r["similarity"]) >= rag.MIN_SIMILARITY,
+                "passes": float(r["similarity"]) >= rag.MIN_SIMILARITY and r["status"] == "approved",
                 "preview": r["preview"],
             }
             for r in rows
