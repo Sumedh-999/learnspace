@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { fetchAssignments, fetchGrades, fetchCourses, fetchQuizzes, fetchAnnouncements, fetchDiscussions, fetchCalendar, streamChat, fetchDocuments, uploadDocument, deleteDocument, authHeaders, setAccessCode } from './api/client'
+import { fetchAssignments, fetchGrades, fetchCourses, fetchQuizzes, fetchAnnouncements, fetchDiscussions, fetchCalendar, streamChat, fetchDocuments, uploadDocument, deleteDocument, approveDocument, authHeaders, setAccessCode, hasFacultyCode, setFacultyCode, clearFacultyCode } from './api/client'
 /* ─────────────────────────  icons  ───────────────────────── */
 const I = {
   grid: <path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z" />,
@@ -251,6 +251,21 @@ tbody tr:hover td{background:var(--rise)}
   border:1px solid var(--edge2);flex-shrink:0;transition:color .12s,border-color .12s}
 .kill:hover:not(:disabled){color:var(--sig);border-color:var(--sig)}
 .kill:disabled{opacity:.4;cursor:not-allowed}
+.kill.okb{color:var(--ok);border-color:var(--ok)}
+.kill.okb:hover:not(:disabled){color:#fff;background:var(--ok);border-color:var(--ok)}
+.acts{display:flex;gap:6px;flex-shrink:0}
+.row-x{font-size:11px;color:var(--warn);margin-top:4px;line-height:1.45}
+.note{margin-top:12px;padding:11px 14px;border-radius:var(--r);font-size:12.5px;
+  background:rgba(217,139,20,.12);color:var(--warn);border:1px solid rgba(217,139,20,.3)}
+.fac{margin:22px 0 0;padding:20px;border:1px solid var(--edge);border-radius:var(--r);background:var(--slab)}
+.fac-t{font-family:var(--dis);font-size:14px;font-weight:600;letter-spacing:-.01em}
+.fac-s{font-size:12px;color:var(--mute);margin:4px 0 12px;line-height:1.5}
+.fac-row{display:flex;gap:8px;max-width:360px}
+.fac-row input{flex:1;background:var(--rise);border:1px solid var(--edge);border-radius:8px;
+  padding:8px 11px;font:inherit;font-size:12.5px;color:var(--paper);outline:none}
+.fac-row input:focus{border-color:var(--edge2)}
+.fac-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  font-size:11.5px;color:var(--mute);margin-top:8px}
 
 /* ── empty / loading ── */
 .void{text-align:center;padding:56px 20px;color:var(--mute);font-size:13px}
@@ -659,13 +674,15 @@ function CalendarPage({ events }) {
     </div>
   )
 }
-
 function Documents() {
   const [docs, setDocs] = useState([])
   const [state, setState] = useState('loading')
   const [busy, setBusy] = useState(null)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [drag, setDrag] = useState(false)
+  const [faculty, setFaculty] = useState(hasFacultyCode())
+  const [codeIn, setCodeIn] = useState('')
   const picker = useRef(null)
 
   const load = async () => {
@@ -681,10 +698,34 @@ function Documents() {
 
   useEffect(() => { load() }, [])
 
+  function unlock(e) {
+    e.preventDefault()
+    const c = codeIn.trim()
+    if (!c) return
+    setFacultyCode(c)
+    setCodeIn('')
+    setFaculty(true)
+    setError('')
+  }
+
+  function lock() {
+    clearFacultyCode()
+    setFaculty(false)
+    setNotice('')
+  }
+
+  // A wrong or revoked faculty code: forget it and show the sign-in again
+  function reason(e, fallback) {
+    const m = (e && e.message) || fallback
+    if (m.startsWith('Only faculty')) { clearFacultyCode(); setFaculty(false) }
+    return m
+  }
+
   async function take(files) {
     const file = files && files[0]
     if (!file || busy) return
     setError('')
+    setNotice('')
 
     if (!file.name.toLowerCase().endsWith('.pdf')) {
       return setError('Only PDF files can be indexed.')
@@ -695,12 +736,18 @@ function Documents() {
 
     setBusy({ name: file.name, phase: 'Reading' })
     try {
-      await uploadDocument(file, phase => setBusy(b => ({ ...b, phase })))
+      const res = await uploadDocument(file, phase => setBusy(b => ({ ...b, phase })))
       setBusy(null)
+      if (res.status === 'pending') {
+        setNotice(res.title + ' is held for review. It contains text that looks like instructions to an AI: "'
+          + (res.flags || []).join('", "') + '". LearnBot won\'t use it until you approve it.')
+      } else if (res.truncated) {
+        setNotice(res.title + ' was indexed, but only its first 400 passages were kept.')
+      }
       await load()
     } catch (e) {
       setBusy(null)
-      setError(e.message || 'Upload failed.')
+      setError(reason(e, 'Upload failed.'))
     }
   }
 
@@ -711,53 +758,86 @@ function Documents() {
       await deleteDocument(doc.id)
       await load()
     } catch (e) {
-      setError(e.message || 'Could not remove that document.')
+      setError(reason(e, 'Could not remove that document.'))
     }
     setBusy(null)
   }
 
-  const totalChunks = Array.isArray(docs)
-    ? docs.reduce((n, d) => n + Number(d.chunks || 0), 0)
-    : 0
+  async function approve(doc) {
+    if (busy) return
+    setBusy({ name: doc.title, phase: 'Approving' })
+    try {
+      await approveDocument(doc.id)
+      setNotice('')
+      await load()
+    } catch (e) {
+      setError(reason(e, 'Could not approve that document.'))
+    }
+    setBusy(null)
+  }
+
+  const live = docs.filter(d => d.status !== 'pending')
+  const held = docs.length - live.length
+  const totalChunks = live.reduce((n, d) => n + Number(d.chunks || 0), 0)
 
   return (
     <div className="page">
       <h1 className="h1">Course documents</h1>
       <p className="sub">
         {docs.length
-          ? docs.length + ' indexed · ' + totalChunks + ' passages searchable by LearnBot'
-          : 'Upload a syllabus or lecture notes and LearnBot can answer from them'}
+          ? live.length + ' indexed · ' + totalChunks + ' passages searchable by LearnBot'
+            + (held ? ' · ' + held + ' held for review' : '')
+          : 'Faculty upload a syllabus or lecture notes, and LearnBot answers from them'}
       </p>
 
-      <div
-        className={'drop' + (drag ? ' over' : '') + (busy ? ' busy' : '')}
-        onDragOver={e => { e.preventDefault(); setDrag(true) }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={e => { e.preventDefault(); setDrag(false); take(e.dataTransfer.files) }}
-        onClick={() => { if (!busy && picker.current) picker.current.click() }}
-        role="button"
-        tabIndex={0}
-        onKeyDown={e => {
-          if ((e.key === 'Enter' || e.key === ' ') && !busy && picker.current) picker.current.click()
-        }}
-      >
-        <input ref={picker} type="file" accept="application/pdf" hidden
-          onChange={e => { take(e.target.files); e.target.value = '' }} />
-        {busy ? (
-          <>
-            <div className="spin" />
-            <div className="drop-t">{busy.phase} {busy.name}</div>
-            <div className="drop-s">Embedding can take a few seconds per document</div>
-          </>
-        ) : (
-          <>
-            <div className="drop-t">Drop a PDF here, or click to choose one</div>
-            <div className="drop-s">Text-based PDFs up to 8 MB. Scans need OCR first.</div>
-          </>
-        )}
-      </div>
+      {faculty ? (
+        <>
+          <div
+            className={'drop' + (drag ? ' over' : '') + (busy ? ' busy' : '')}
+            onDragOver={e => { e.preventDefault(); setDrag(true) }}
+            onDragLeave={() => setDrag(false)}
+            onDrop={e => { e.preventDefault(); setDrag(false); take(e.dataTransfer.files) }}
+            onClick={() => { if (!busy && picker.current) picker.current.click() }}
+            role="button"
+            tabIndex={0}
+            onKeyDown={e => {
+              if ((e.key === 'Enter' || e.key === ' ') && !busy && picker.current) picker.current.click()
+            }}
+          >
+            <input ref={picker} type="file" accept="application/pdf" hidden
+              onChange={e => { take(e.target.files); e.target.value = '' }} />
+            {busy ? (
+              <>
+                <div className="spin" />
+                <div className="drop-t">{busy.phase} {busy.name}</div>
+                <div className="drop-s">Embedding can take a few seconds per document</div>
+              </>
+            ) : (
+              <>
+                <div className="drop-t">Drop a PDF here, or click to choose one</div>
+                <div className="drop-s">Text-based PDFs up to 8 MB. Scans need OCR first.</div>
+              </>
+            )}
+          </div>
+          <div className="fac-bar">
+            Faculty mode · uploads are scanned for injected instructions
+            <button className="more" onClick={lock}>Lock</button>
+          </div>
+        </>
+      ) : (
+        <form className="fac" onSubmit={unlock}>
+          <div className="fac-t">Faculty only</div>
+          <div className="fac-s">Students can ask LearnBot about these documents. Uploading and removing them needs the faculty code.</div>
+          <div className="fac-row">
+            <input type="password" value={codeIn} onChange={e => setCodeIn(e.target.value)}
+              placeholder="Faculty code" aria-label="Faculty code" />
+            <button className="kill" type="submit" disabled={!codeIn.trim()}>Unlock</button>
+          </div>
+        </form>
+      )}
 
       {error && <div className="warn">{error}</div>}
+      {notice && <div className="note">{notice}</div>}
 
       <section className="panel" style={{ marginTop: 18 }}>
         <header className="ph">
@@ -769,7 +849,7 @@ function Documents() {
           {state === 'error' && <Empty head="Couldn't load documents" note="The server may be waking up." />}
           {state === 'ready' && !docs.length &&
             <Empty head="Nothing indexed yet"
-              note="Once you upload a document, ask LearnBot about it and it will cite the source." />}
+              note="Once faculty upload a document, ask LearnBot about it and it will cite the source." />}
           {docs.map(doc => (
             <div className="row" key={doc.id}>
               <span className="fileico">PDF</span>
@@ -778,9 +858,19 @@ function Documents() {
                 <div className="row-s">
                   {doc.pages} pages · {doc.chunks} passages · added {String(doc.uploaded_at).slice(0, 10)}
                 </div>
+                {doc.status === 'pending' && doc.flags &&
+                  <div className="row-x">Flagged: {doc.flags}</div>}
               </div>
-              <button className="kill" onClick={() => remove(doc)} disabled={!!busy}
-                aria-label={'Remove ' + doc.title}>Remove</button>
+              {doc.status === 'pending' && <span className="chip c-warn">Held for review</span>}
+              {faculty && (
+                <div className="acts">
+                  {doc.status === 'pending' &&
+                    <button className="kill okb" onClick={() => approve(doc)} disabled={!!busy}
+                      aria-label={'Approve ' + doc.title}>Approve</button>}
+                  <button className="kill" onClick={() => remove(doc)} disabled={!!busy}
+                    aria-label={'Remove ' + doc.title}>Remove</button>
+                </div>
+              )}
             </div>
           ))}
         </div>
