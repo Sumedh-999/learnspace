@@ -1,23 +1,32 @@
 const BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const KEY = 'ls_code'
+const FACULTY_KEY = 'ls_faculty'
 
-/* ── access code ── */
-const code = () => {
-  try { return localStorage.getItem(KEY) || '' } catch { return '' }
+/* ── stored codes ── */
+const read = (k) => {
+  try { return localStorage.getItem(k) || '' } catch { return '' }
+}
+const write = (k, v) => {
+  try { v ? localStorage.setItem(k, String(v).trim()) : localStorage.removeItem(k) } catch { /* storage blocked */ }
 }
 
+/* ── student access code ── */
 export const authHeaders = (extra = {}) => {
-  const c = code()
+  const c = read(KEY)
   return c ? { ...extra, 'X-Access-Code': c } : { ...extra }
 }
+export const setAccessCode = (v) => write(KEY, v)
+export const hasAccessCode = () => !!read(KEY)
+export const clearAccessCode = () => write(KEY, '')
 
-export const setAccessCode = (v) => {
-  try { localStorage.setItem(KEY, String(v).trim()) } catch { /* storage blocked */ }
+/* ── faculty code (upload, approve, remove) ── */
+export const facultyHeaders = (extra = {}) => {
+  const c = read(FACULTY_KEY)
+  return c ? { ...extra, 'X-Faculty-Code': c } : { ...extra }
 }
-export const hasAccessCode = () => !!code()
-export const clearAccessCode = () => {
-  try { localStorage.removeItem(KEY) } catch { /* storage blocked */ }
-}
+export const setFacultyCode = (v) => write(FACULTY_KEY, v)
+export const hasFacultyCode = () => !!read(FACULTY_KEY)
+export const clearFacultyCode = () => write(FACULTY_KEY, '')
 
 // Shareable link: https://your-app.vercel.app/?code=XYZ saves the code and cleans the URL
 ;(function takeCodeFromUrl() {
@@ -77,7 +86,6 @@ export const fetchDocuments = () =>
   })
 
 async function failure(res, fallback) {
-  if (res.status === 401) return new Error('This needs an access code. Open LearnBot and enter it first.')
   let detail = fallback
   try { detail = (await res.json()).detail || detail } catch {}
   return new Error(detail)
@@ -90,19 +98,28 @@ export async function uploadDocument(file, onPhase = () => {}) {
 
   const res = await fetch(`${BASE}/api/documents/`, {
     method: 'POST',
-    headers: authHeaders(),          // no Content-Type — the browser sets it for FormData
+    headers: facultyHeaders(),        // no Content-Type — the browser sets it for FormData
     body: fd
   })
   if (!res.ok) throw await failure(res, `Upload failed (${res.status})`)
 
   onPhase('Indexing')
+  return res.json()                   // { id, title, chunks, status, flags, truncated }
+}
+
+export async function approveDocument(id) {
+  const res = await fetch(`${BASE}/api/documents/${id}/approve`, {
+    method: 'POST',
+    headers: facultyHeaders()
+  })
+  if (!res.ok) throw await failure(res, 'Could not approve that document')
   return res.json()
 }
 
 export async function deleteDocument(id) {
   const res = await fetch(`${BASE}/api/documents/${id}`, {
     method: 'DELETE',
-    headers: authHeaders()
+    headers: facultyHeaders()
   })
   if (!res.ok) throw await failure(res, 'Could not remove that document')
   return res.json()
