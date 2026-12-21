@@ -7,6 +7,7 @@ would otherwise be per-worker and the real limit would be N times higher.
 """
 import os
 import time
+import hmac
 from collections import defaultdict, deque
 
 from fastapi import Header, HTTPException, Request
@@ -71,3 +72,16 @@ def rate_limit(kind: str):
                 _hits.pop(k, None)
 
     return _check
+    
+FACULTY_CODE = os.getenv("FACULTY_CODE", "").strip()
+
+
+def check_faculty(x_faculty_code: str | None = Header(default=None)):
+    """Dependency: only faculty can upload or remove documents.
+
+    Fails closed: if FACULTY_CODE isn't set, nobody can upload.
+    """
+    if not FACULTY_CODE:
+        raise HTTPException(503, "Uploads are disabled until a faculty code is configured.")
+    if not hmac.compare_digest((x_faculty_code or "").strip(), FACULTY_CODE):
+        raise HTTPException(403, "Only faculty can upload or remove documents.")
