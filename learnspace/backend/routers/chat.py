@@ -147,7 +147,15 @@ LABEL = {
 
 def _json(rows):
     return json.dumps([dict(r) for r in rows], default=str)
-
+    
+def _doc_block(passages) -> str:
+    """Wrap each passage in <document> tags so the model can tell data from instructions."""
+    out = []
+    for p in passages:
+        title = str(p["title"]).replace('"', "'")
+        body = str(p["content"]).replace("</document", "</ document")  # stop fake closing tags
+        out.append(f'<document title="{title}">\n{body}\n</document>')
+    return "\n".join(out)
 
 async def build_context(conn, student_id: int, question: str) -> tuple[str, dict]:
     t = {}
